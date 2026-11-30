@@ -605,7 +605,8 @@
     const date = document.createElement('em');
     date.textContent = range.date;
     heading.append(name, date);
-    if (status.short) {
+    // No "あと○日" (test days can move): only "終了" and "期末試験の範囲".
+    if (status.short && ['after', 'term-part'].includes(status.phase)) {
       const chip = document.createElement('span');
       chip.className = `range-status ${status.phase}`;
       chip.textContent = status.short;
@@ -725,8 +726,7 @@
     if (!notice) return;
     const { today, current } = notice;
     if (notice.kind === 'term-now') {
-      const status = rangeStatus(today);
-      setTextSafe('#termNoticeTitle', `定期テストモード：${termName(today)}${status.long ? `（${status.long}）` : ''}`);
+      setTextSafe('#termNoticeTitle', `定期テストモード：${termName(today)}`);
       setTextSafe('#termNoticeBody', `範囲は ${roundsOf(today).map(roundName).join('＋')}（Lesson ${today.lessonStart}–${today.lessonEnd}・${today.wordCount}語）。いまは「${current ? current.label : 'カスタム単語リスト'}」を学習中です。`);
       setTextSafe('#termNoticeSwitch', '定期テストの範囲にする');
     } else {

@@ -14,6 +14,10 @@
 
 (() => {
   const MOTIVATION_VERSION = '1.3.0';
+  // 先生の方針（2026-11-30）：試験日は急に変わることがあるので、テストまでの
+  // 「あと○日」と、それをもとにした1日の制覇ペースは画面に出さない。
+  // 出すときは true にする（日付は範囲の自動切替には引き続き使う）。
+  const SHOW_TEST_COUNTDOWN = false;
   const STORAGE_KEY = 'wordFrontline:study-plus:motivation:v1';
   const streak = window.WordFrontlineStreak;
   const plus = window.WordFrontlinePlus;
@@ -690,7 +694,12 @@
     return { label: 'テスト終了', short: '終了', days: null, phase: 'after' };
   }
 
-  function paceText(summary = conquestSummary(), countdown = testCountdown()) {
+  // What the screens show: nothing date-based while SHOW_TEST_COUNTDOWN is off.
+  function shownCountdown(range = currentRange(), now = new Date()) {
+    return SHOW_TEST_COUNTDOWN ? testCountdown(range, now) : { label: '', short: '', days: null, phase: 'none' };
+  }
+
+  function paceText(summary = conquestSummary(), countdown = shownCountdown()) {
     const remaining = summary.total - summary.conquered;
     if (!summary.total) return '';
     if (remaining <= 0) return '全単語を制覇！この調子で完全制覇を目指そう。';
@@ -2096,8 +2105,9 @@
 
     const summary = conquestSummary(activeSenses());
     const snapshotChanged = snapshotConquest(summary);
-    const countdown = testCountdown();
+    const countdown = shownCountdown();
     setText('mtvCountdown', countdown.short || countdown.label);
+    $id('mtvCountdown')?.classList.toggle('hidden', !(countdown.short || countdown.label));
     $id('mtvCountdown')?.classList.toggle('urgent', countdown.phase === 'before' && countdown.days <= 7 || countdown.phase === 'during');
     setText('mtvConquestPct', `${summary.pct}%`);
     setText('mtvConquestCount', `${summary.conquered} / ${summary.total}語 制覇`);
@@ -2405,7 +2415,7 @@
     if (!body) return;
     const list = activeSenses();
     const summary = conquestSummary(list);
-    const countdown = testCountdown();
+    const countdown = shownCountdown();
     const lessons = lessonMap();
     const groups = new Map();
     for (const sense of list) {
@@ -2426,7 +2436,7 @@
           <span>${summary.conquered} / ${summary.total}語 制覇${delta !== null ? ` ・ 7日間で${delta >= 0 ? '+' : ''}${delta}語` : ''}</span>
         </div>
         <div class="mtv-conquest-side">
-          <span class="mtv-countdown big ${countdown.phase === 'before' && countdown.days <= 7 || countdown.phase === 'during' ? 'urgent' : ''}">${esc(countdown.label)}</span>
+          ${countdown.label ? `<span class="mtv-countdown big ${countdown.phase === 'before' && countdown.days <= 7 || countdown.phase === 'during' ? 'urgent' : ''}">${esc(countdown.label)}</span>` : ''}
           <p>${esc(paceText(summary, countdown))}</p>
         </div>
       </div>
@@ -2967,6 +2977,9 @@
     test('1月のテストは翌年として扱う', () => parseRangeDates({ date: '1月12–13日' }, new Date(2026, 9, 21))?.start === '2027-01-12');
     test('カウントダウンの日数', () => testCountdown({ id: 'exam-5', date: '10月26–27日' }, new Date(2026, 9, 21)).days === 5);
     test('テスト期間中の表示', () => testCountdown({ id: 'exam-5', date: '10月26–27日' }, new Date(2026, 9, 27)).phase === 'during');
+    test('「あと○日」とペースは画面に出さない（先生の方針）', () => SHOW_TEST_COUNTDOWN
+      || (shownCountdown({ id: 'term-kimatsu', date: '12月7日まで' }, new Date(2026, 10, 30)).label === ''
+        && paceText({ total: 367, conquered: 0 }, shownCountdown()) === '残り367語。3回連続正解で「制覇」になります。'));
     test('「12月7日まで」は最終日まで数える', () => {
       const range = { id: 'term-kimatsu', date: '12月7日まで' };
       const before = testCountdown(range, new Date(2026, 10, 30));
