@@ -1,0 +1,199 @@
+/* WORD FRONTLINE Study Plus: update notes (アップデートノート) */
+
+/* ---------- Start screen: chip next to the STUDY PLUS badge ---------- */
+
+.update-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 15px 0 0 8px;
+  padding: 6px 13px;
+  border: 1px solid #4f9cc4;
+  border-radius: 999px;
+  background: #0b2234;
+  color: #dff6ff;
+  font-size: clamp(11px, 1.6vw, 15px);
+  font-weight: 900;
+  letter-spacing: .04em;
+  line-height: 1.2;
+  vertical-align: top;
+  cursor: pointer;
+}
+.update-chip:hover { background: #12344d; border-color: #6fdcff; }
+.update-chip-icon { font-size: 1.05em; }
+.update-chip-new {
+  display: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ffe268;
+  color: #241a00;
+  font-size: .75em;
+  letter-spacing: .06em;
+}
+.update-chip.is-new { border-color: #ffe268; box-shadow: 0 0 18px #ffe26840; }
+.update-chip.is-new .update-chip-new { display: inline-block; animation: updateNewBlink 1.8s ease-in-out infinite; }
+
+@keyframes updateNewBlink { 50% { opacity: .55; } }
+
+/* ---------- Dialog ---------- */
+
+#updateNotesLayer { z-index: 235; }
+.update-modal { width: min(800px, 100%); }
+
+.update-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.update-head h2 { margin-bottom: 0; }
+.update-kicker {
+  margin: 0 0 2px;
+  color: var(--cyan);
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: .16em;
+}
+
+.update-note { margin-top: 14px; }
+.update-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  color: #9bb5ca;
+  font-size: 13px;
+  font-weight: 800;
+}
+.update-ver {
+  padding: 2px 9px;
+  border: 1px solid #3c7b9f;
+  border-radius: 999px;
+  color: #9fe8ff;
+}
+.update-new {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ffe268;
+  color: #241a00;
+  font-size: 11px;
+  letter-spacing: .08em;
+}
+.modal .update-title {
+  margin: 0 0 12px;
+  color: #fff;
+  font-size: clamp(18px, 2.4vw, 22px);
+  letter-spacing: 0;
+  line-height: 1.4;
+}
+
+/* In short (①②…) */
+.update-summary {
+  list-style: none;
+  display: grid;
+  gap: 4px;
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 1px solid #3c7b9f;
+  border-radius: 12px;
+  background: #0a2034;
+}
+.update-summary li {
+  display: flex;
+  gap: 8px;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.5;
+}
+.update-summary b { flex: 0 0 auto; color: var(--yellow); }
+
+/* Big feature cards */
+.update-features {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.update-feature {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid #2f5873;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #10263a, #0a1928);
+}
+.update-feature.tone-term { border-color: #b4577a; background: linear-gradient(180deg, #2a1830, #170f1f); }
+.update-feature.tone-reverse { border-color: #3aa6cf; background: linear-gradient(180deg, #0f2c42, #0a1a29); }
+.update-icon { font-size: 26px; line-height: 1.15; }
+.modal .update-feature h4 { margin: 0 0 4px; color: #fff; font-size: 17px; }
+.update-feature p { margin: 0; color: #d4e5f0; font-size: 14px; line-height: 1.65; }
+.update-feature .update-where { margin-top: 8px; color: #9fe8ff; font-size: 13px; }
+.update-feature.tone-term .update-where { color: #ffb3c6; }
+
+/* Small items */
+.modal .update-subhead {
+  margin: 16px 0 8px;
+  color: var(--cyan);
+  font-size: 13px;
+  letter-spacing: .1em;
+}
+.update-items {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.update-items li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid #23435a;
+  border-radius: 12px;
+  background: #0a1826;
+}
+.update-items .update-icon { font-size: 20px; }
+.update-items strong { display: block; color: #fff; font-size: 14px; }
+.update-text { display: block; margin-top: 2px; color: #c4d8e6; font-size: 13px; line-height: 1.6; }
+
+/* Earlier updates */
+.update-history {
+  margin-top: 18px;
+  padding-top: 10px;
+  border-top: 1px solid #23435a;
+}
+.update-history summary {
+  padding: 6px 0;
+  color: #9fe8ff;
+  font-size: 14px;
+  font-weight: 900;
+  cursor: pointer;
+}
+.update-history .update-note {
+  padding: 12px;
+  border: 1px solid #1f3b50;
+  border-radius: 12px;
+  background: #08141f;
+}
+.modal .update-history .update-title { font-size: 16px; }
+
+/* ---------- Responsive ---------- */
+
+@media (max-width: 699px) {
+  /* The chip does not fit beside the badge on a phone: own centered line. */
+  .update-chip { display: flex; width: fit-content; margin: 8px auto 0; }
+  .update-modal { padding: 16px; }
+  .update-features,
+  .update-items { grid-template-columns: 1fr; }
+  .update-feature { padding: 12px; }
+  .update-feature p { font-size: 13.5px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-chip.is-new .update-chip-new { animation: none; }
+}
+.reduced-motion .update-chip.is-new .update-chip-new { animation: none; }

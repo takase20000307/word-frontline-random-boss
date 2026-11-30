@@ -13,7 +13,7 @@
 'use strict';
 
 (() => {
-  const MOTIVATION_VERSION = '1.3.0';
+  const MOTIVATION_VERSION = '1.3.1';
   // 先生の方針（2026-11-30）：試験日は急に変わることがあるので、テストまでの
   // 「あと○日」と、それをもとにした1日の制覇ペースは画面に出さない。
   // 出すときは true にする（日付は範囲の自動切替には引き続き使う）。
@@ -2846,6 +2846,9 @@
     if (!layer || !layer.classList.contains('hidden') || !celebrations.length) return;
     if (gameStateIs('ANSWERING', 'QUESTION_INTRO', 'RESOLVING', 'REWARD', 'BOSS_PHASE', 'ANSWER_LOCKED', 'SETTINGS', 'PAUSED')) return;
     if (topMtvLayer() || gameDialogOpen()) return;
+    // Unread update notes open first on the start screen; this reward waits
+    // and appears when they are closed (they call showPendingCelebrations).
+    if (window.WordFrontlineUpdateNotes?.openIfPending?.()) return;
     const item = celebrations.shift();
     setText('mtvCelebrateIcon', item.icon);
     setText('mtvCelebrateTitle', item.title);
@@ -3110,6 +3113,9 @@
       return milestone ? { ...milestone } : null;
     },
     xpTable: () => ({ ...XP }),
+    // For dialogs of other layers (update notes): show rewards that waited
+    // while they were open, if the start or mode screen is calm now.
+    showPendingCelebrations: () => showCelebrationWhenCalm(),
     dailyStatus: () => dailyStatus(),
     todayMission: () => ({ ...todayMission() }),
     weeklyStats: () => weeklyStats(),
