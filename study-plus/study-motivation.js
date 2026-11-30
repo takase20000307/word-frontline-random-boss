@@ -13,7 +13,7 @@
 'use strict';
 
 (() => {
-  const MOTIVATION_VERSION = '1.1.0';
+  const MOTIVATION_VERSION = '1.2.0';
   const STORAGE_KEY = 'wordFrontline:study-plus:motivation:v1';
   const streak = window.WordFrontlineStreak;
   const plus = window.WordFrontlinePlus;
@@ -657,26 +657,29 @@
   }
 
   // "10月26–27日" → first and last test day in the current school year.
+  // "12月7日まで" → only the last day is known (untilOnly).
+  // The dates are read by word-frontline-plus.js, the same reader that moves
+  // the automatic range, so the countdown and the switch never disagree.
   function parseRangeDates(range, now = new Date()) {
-    const match = /(\d{1,2})月(\d{1,2})日?(?:\s*[–\-〜~]\s*(?:(\d{1,2})月)?(\d{1,2})日)?/.exec(String(range?.date || ''));
-    if (!match) return null;
-    const month = Number(match[1]);
-    const day = Number(match[2]);
-    const endMonth = match[3] ? Number(match[3]) : month;
-    const endDay = match[4] ? Number(match[4]) : day;
-    const schoolYear = now.getMonth() + 1 >= 4 ? now.getFullYear() : now.getFullYear() - 1;
-    const yearFor = m => (m >= 4 ? schoolYear : schoolYear + 1);
-    const start = new Date(yearFor(month), month - 1, day);
-    const end = new Date(yearFor(endMonth), endMonth - 1, endDay);
-    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
-    return { start: todayKey(start), end: todayKey(end) };
+    const schedule = plus?.rangeSchedule?.(range, now);
+    if (!schedule?.end) return null;
+    return { start: todayKey(schedule.start || schedule.end), end: todayKey(schedule.end), untilOnly: Boolean(schedule.untilOnly) };
   }
 
   function testCountdown(range = currentRange(), now = new Date()) {
     if (!isOfficialSource() || !range) return { label: '自由練習', days: null, phase: 'none' };
     const dates = parseRangeDates(range, now);
-    if (!dates) return { label: range.id === 'all' ? '学年末に向けて' : 'テスト日未設定', days: null, phase: 'none' };
+    if (!dates) return { label: range.id === 'all' ? '単コンに向けて' : 'テスト日未設定', days: null, phase: 'none' };
     const today = todayKey(now);
+    if (dates.untilOnly) {
+      // Only the last day of the test period is known: count down to it.
+      const [, endMonth, endDay] = dates.end.split('-').map(Number);
+      const deadline = `${endMonth}/${endDay}`;
+      const left = daysBetween(dates.end, today);
+      if (left > 0) return { label: `${deadline}まで あと${left}日`, short: `${deadline}まで あと${left}日`, days: left, phase: 'before', deadline };
+      if (left === 0) return { label: `今日（${deadline}）まで！`, short: '今日まで', days: 0, phase: 'during', deadline };
+      return { label: 'テスト終了', short: '終了', days: null, phase: 'after' };
+    }
     const days = daysBetween(dates.start, today);
     if (days > 0) return { label: `テストまで あと${days}日`, short: `あと${days}日`, days, phase: 'before' };
     if (daysBetween(dates.end, today) >= 0) {
@@ -691,7 +694,7 @@
     if (remaining <= 0) return '全単語を制覇！この調子で完全制覇を目指そう。';
     if (countdown.phase === 'before' && countdown.days > 0) {
       const perDay = Math.ceil(remaining / countdown.days);
-      return `残り${remaining}語 → 1日${perDay}語の制覇ペースでテストまでに全制覇`;
+      return `残り${remaining}語 → 1日${perDay}語の制覇ペースで${countdown.deadline || 'テスト'}までに全制覇`;
     }
     if (countdown.phase === 'during') return `残り${remaining}語。最後のひと押し！`;
     return `残り${remaining}語。3回連続正解で「制覇」になります。`;
@@ -774,6 +777,31 @@
       });
       battlePing(`📖 図鑑 ${pct}% 達成！`, 'card');
     }
+  }
+
+  // Cards are shared between ranges, so a range opened for the first time
+  // (for example a term exam made of earlier tests) can already be past a
+  // milestone without any new card. Grant what is due when the range is
+  // shown. Custom lists keep the old rule (only a new card counts).
+  function reconcileCardMilestones() {
+    if (!ready || !isOfficialSource()) return false;
+    const key = currentRangeKey();
+    const before = mstate.milestones[key]?.length || 0;
+    checkCardMilestones();
+    const changed = (mstate.milestones[key]?.length || 0) !== before;
+    if (changed) persist();
+    return changed;
+  }
+
+  // Rewards found outside a game (a range switch, restoring the word list)
+  // wait for a calm start or mode screen, so the notice never covers another
+  // dialog or a game. Otherwise it stays queued for the next start screen.
+  function showCelebrationWhenCalm() {
+    if (!gameStateIs('START')) return;
+    if (document.querySelector('.modal-layer:not(.hidden)')) return;
+    const onStart = !$id('startScreen')?.classList.contains('hidden');
+    const onModes = !$id('modeScreen')?.classList.contains('hidden');
+    if (onStart || onModes) showNextCelebration();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1804,6 +1832,7 @@
       const result = previous.showScreen(which);
       renderGhostChip();
       if (which === 'start' && ready) {
+        reconcileCardMilestones();
         renderDashboard();
         announceStreakNotices();
         setTimeout(showNextCelebration, 250);
@@ -1829,7 +1858,10 @@
     initializeWords = function initializeWordsMotivation() {
       restorePool();
       const result = previous.initializeWords();
-      if (ready) renderDashboard();
+      if (ready) {
+        if (reconcileCardMilestones()) setTimeout(showCelebrationWhenCalm, 300);
+        renderDashboard();
+      }
       return result;
     };
   }
@@ -2328,6 +2360,39 @@
     openLayer('mtvConquestLayer');
   }
 
+  // A term exam (定期テスト) spans several vocabulary tests.
+  function termRounds() {
+    if (!isOfficialSource()) return [];
+    const range = currentRange();
+    if (!range || !plus?.isTermRange?.(range)) return [];
+    return plus.roundsForRange?.(range) || [];
+  }
+
+  // "第5回・GW課題" → "第5回"
+  function roundName(round) {
+    return String(round?.label || '').split('・')[0];
+  }
+
+  // Progress of each vocabulary test inside a term exam, so students can see
+  // which part still needs work.
+  function roundSplitHtml(list, lessons, rounds = termRounds()) {
+    if (rounds.length < 2) return '';
+    const rows = rounds.map(round => {
+      const part = list.filter(sense => {
+        const lesson = lessons.get(sense.english.toLowerCase());
+        return lesson >= round.lessonStart && lesson <= round.lessonEnd;
+      });
+      const partSummary = conquestSummary(part);
+      return `
+        <li class="mtv-round-row">
+          <span class="mtv-round-name">${esc(roundName(round))} <small>Lesson ${round.lessonStart}–${round.lessonEnd}</small></span>
+          <span class="mtv-stack-bar" aria-hidden="true">${stackBarHtml(partSummary)}</span>
+          <span class="mtv-round-pct"><b>${partSummary.pct}%</b> <small>${partSummary.conquered} / ${partSummary.total}語</small></span>
+        </li>`;
+    }).join('');
+    return `<div class="mtv-round-split"><p class="plus-kicker">定期テストの内訳</p><ul>${rows}</ul></div>`;
+  }
+
   function renderConquestLayer() {
     const body = $id('mtvConquestBody');
     if (!body) return;
@@ -2343,6 +2408,8 @@
       groups.get(key).push(sense);
     }
     const sortedGroups = [...groups.entries()].sort((a, b) => (parseInt(a[0].slice(1), 10) || 0) - (parseInt(b[0].slice(1), 10) || 0));
+    const rounds = termRounds();
+    const roundStarts = new Map(rounds.map(round => [`L${round.lessonStart}`, round]));
     const delta = conquestWeekDelta(summary);
     setText('mtvConquestTitle', `制覇マップ — ${currentRangeLabel()}`);
     body.innerHTML = `
@@ -2360,9 +2427,11 @@
       <ul class="mtv-legend">
         ${CONQUEST_STATES.map((info, level) => `<li><i style="background:${info.color}"></i>${info.label} <b>${summary.counts[level]}</b></li>`).join('')}
       </ul>
+      ${roundSplitHtml(list, lessons, rounds)}
       <p class="mtv-note">「制覇」＝3回連続正解、「完全制覇」＝5回連続正解。間違えると「苦手」に戻ります。マスを押すと意味を確認できます。</p>
       <div class="mtv-map">
         ${sortedGroups.map(([label, senses]) => `
+          ${roundStarts.has(label) ? `<p class="mtv-map-round">${esc(roundName(roundStarts.get(label)))}（Lesson ${roundStarts.get(label).lessonStart}–${roundStarts.get(label).lessonEnd}）</p>` : ''}
           <div class="mtv-map-row">
             <span class="mtv-map-label">${esc(label)}</span>
             <span class="mtv-map-cells">
@@ -2745,11 +2814,21 @@
 
   /* Celebrations */
 
+  // A dialog of the game itself is open (editor, settings, pause, range
+  // picker, memorization, battle lobby…). The result screen is not counted:
+  // rewards are announced there on purpose.
+  function gameDialogOpen() {
+    return [...document.querySelectorAll('.modal-layer:not(.hidden)')]
+      .some(element => element.id !== 'resultLayer' && !LAYERS.includes(element.id));
+  }
+
+  // Waits (keeps the queue) while the student is playing, paused, in a game
+  // dialog or in another motivation layer; a later safe moment shows it.
   function showNextCelebration() {
     const layer = $id('mtvCelebrateLayer');
     if (!layer || !layer.classList.contains('hidden') || !celebrations.length) return;
-    if (gameStateIs('ANSWERING', 'QUESTION_INTRO', 'RESOLVING', 'REWARD', 'BOSS_PHASE', 'ANSWER_LOCKED')) return;
-    if (topMtvLayer()) return;
+    if (gameStateIs('ANSWERING', 'QUESTION_INTRO', 'RESOLVING', 'REWARD', 'BOSS_PHASE', 'ANSWER_LOCKED', 'SETTINGS', 'PAUSED')) return;
+    if (topMtvLayer() || gameDialogOpen()) return;
     const item = celebrations.shift();
     setText('mtvCelebrateIcon', item.icon);
     setText('mtvCelebrateTitle', item.title);
@@ -2881,6 +2960,24 @@
     test('1月のテストは翌年として扱う', () => parseRangeDates({ date: '1月12–13日' }, new Date(2026, 9, 21))?.start === '2027-01-12');
     test('カウントダウンの日数', () => testCountdown({ id: 'exam-5', date: '10月26–27日' }, new Date(2026, 9, 21)).days === 5);
     test('テスト期間中の表示', () => testCountdown({ id: 'exam-5', date: '10月26–27日' }, new Date(2026, 9, 27)).phase === 'during');
+    test('「12月7日まで」は最終日まで数える', () => {
+      const range = { id: 'term-kimatsu', date: '12月7日まで' };
+      const before = testCountdown(range, new Date(2026, 10, 30));
+      return before.days === 7 && before.phase === 'before' && before.deadline === '12/7'
+        && paceText({ total: 367, conquered: 0 }, before) === '残り367語 → 1日53語の制覇ペースで12/7までに全制覇'
+        && testCountdown(range, new Date(2026, 11, 7)).phase === 'during'
+        && testCountdown(range, new Date(2026, 11, 8)).phase === 'after';
+    });
+    test('学年末試験は3月4日から', () => parseRangeDates({ date: '3月4–9日' }, new Date(2026, 10, 30))?.start === '2027-03-04');
+    test('カウントダウンは範囲の自動切替と同じ日付で動く', () => {
+      if (!isOfficialSource() || !plus?.rangeStatus) return true;
+      const days = [[2026, 3, 10], [2026, 10, 30], [2026, 11, 7], [2026, 11, 8], [2027, 1, 10], [2027, 2, 5], [2027, 2, 10]];
+      return (data?.ranges || []).filter(range => range.id !== 'all').every(range =>
+        days.every(([year, month, day]) => {
+          const now = new Date(year, month, day);
+          return testCountdown(range, now).phase === plus.rangeStatus(range, now).phase;
+        }));
+    });
     test('作戦は8日間すべて違う', () => {
       const ids = Array.from({ length: MISSIONS.length }, (_, index) => todayMission(shiftKey('2026-10-21', index)).id);
       return new Set(ids).size === MISSIONS.length;
@@ -2975,8 +3072,10 @@
     watchResults();
     ready = true;
     renderModeGrid();
+    const milestoneDue = reconcileCardMilestones();
     renderDashboard();
     announceStreakNotices();
+    if (milestoneDue) setTimeout(showCelebrationWhenCalm, 600);
     runSelfTests();
     document.documentElement.dataset.studyPlusMotivation = MOTIVATION_VERSION;
   });

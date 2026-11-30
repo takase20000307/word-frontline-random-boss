@@ -463,6 +463,35 @@ body[data-game-state="REWARD"] #app.mission-listen .question-card::after { conte
 .mtv-cell.l3 { background: #43d9ff; }
 .mtv-cell.l4 { background: #ffd166; box-shadow: 0 0 8px rgba(255, 209, 102, .7); }
 
+/* Term exam (定期テスト): progress of each vocabulary test inside it. */
+.mtv-round-split {
+  margin: 12px 0 4px;
+  border: 1px solid #4a2c3d;
+  border-radius: 12px;
+  background: rgba(232, 106, 138, .07);
+  padding: 10px 12px;
+}
+
+.mtv-round-split .plus-kicker { margin: 0 0 6px; color: #ff9db5; }
+.mtv-round-split ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.mtv-round-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) 130px; align-items: center; gap: 10px; }
+.mtv-round-name { color: #fff; font-size: 14px; font-weight: 1000; white-space: nowrap; }
+.mtv-round-name small { color: #d6a6b7; font-size: 11px; font-weight: 800; }
+.mtv-round-pct { color: #d7e7f2; font-size: 12px; text-align: right; white-space: nowrap; }
+.mtv-round-pct b { color: #43d9ff; font-size: 16px; }
+
+.mtv-map-round {
+  margin: 6px 0 0;
+  border-top: 1px solid #4a2c3d;
+  padding-top: 7px;
+  color: #ff9db5;
+  font-size: 12px;
+  font-weight: 1000;
+  letter-spacing: .04em;
+}
+
+.mtv-map-round:first-child { margin-top: 0; border-top: 0; padding-top: 0; }
+
 /* Word cards */
 
 .mtv-cards-summary {
@@ -917,6 +946,8 @@ body[data-game-state="REWARD"] #app.mission-listen .question-card::after { conte
   .mtv-cards-summary .wide { grid-column: 1 / -1; }
   .mtv-card-grid { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
   .mtv-map-row { grid-template-columns: 34px 1fr; }
+  .mtv-round-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 5px; }
+  .mtv-round-row .mtv-stack-bar { grid-column: 1 / -1; grid-row: 2; }
   .mtv-cell { width: 22px; height: 22px; }
   .mtv-res-rank { flex-wrap: wrap; }
   .mtv-res-crate { flex-basis: 100%; }

@@ -98,9 +98,36 @@ window.WordFrontlineData = {
       "topics": [],
       "wordCount": 130
     },
+    // 定期テスト（"kind": "term"）: 範囲選択の上段に「定期テスト」として並びます。
+    // "date" の最終日までは日付から自動で選ばれ、翌日から次のテストの範囲に移ります。
+    // 開始日がわかれば "12月2–7日" のように書くと「テストまで あと○日」になります。
+    {
+      "id": "term-kimatsu",
+      "order": 10,
+      "kind": "term",
+      "label": "期末試験・第5回＋第6回",
+      "lessonStart": 40,
+      "lessonEnd": 56,
+      "date": "12月7日まで",
+      "rounds": ["exam-5", "exam-6"],
+      "topics": [],
+      "wordCount": 367
+    },
+    {
+      "id": "term-gakunenmatsu",
+      "order": 11,
+      "kind": "term",
+      "label": "学年末試験・第7回〜第9回",
+      "lessonStart": 57,
+      "lessonEnd": 68,
+      "date": "3月4–9日",
+      "rounds": ["exam-7", "exam-8", "exam-9"],
+      "topics": [],
+      "wordCount": 255
+    },
     {
       "id": "all",
-      "order": 10,
+      "order": 12,
       "label": "第二回単コン・高校入試中課題",
       "lessonStart": 1,
       "lessonEnd": 68,
