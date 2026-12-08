@@ -171,4 +171,4 @@
 
 ## 費用と通信
 
-GitHub Pages、Web Speech API、端末内保存を使うため、Firebaseや有料サーバーは不要です。通常学習とリスニングはオフラインでも動きます。オンライン対戦だけはPeerJS/WebRTCの通信を使います。
+GitHub Pages、Web Speech API、端末内保存を使うため、Firebaseや有料サーバーは不要です。通常学習とリスニングはオフラインでも動きます。オンライン対戦だけはPeerJS/WebRTCの通信を使います。端末どうしが直接つながらない回線（学校Wi-Fiやモバイル回線など）では、数秒で自動的に「中継モード」へ切り替え、PeerJSの接続サーバー経由で対戦データ（問題・回答番号・得点）を送ります。どちらの場合も `0.peerjs.com` へのHTTPS通信が必要です。PeerJSの無料TURN中継サーバーが終了したため、以前の版では直接つながらない回線で「Negotiation of connection to … failed.」と出て対戦できませんでしたが、3.3.1で解消しています。つながらないときは、全員がページを再読み込みし、ホストが対戦コードを作り直してください。切り分けのために、参加する側だけ最初から中継モードで参加することもできます: <https://takase20000307.github.io/word-frontline-random-boss/study-plus/?pairRelay=1>

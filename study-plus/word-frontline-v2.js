@@ -15,7 +15,7 @@
 'use strict';
 
 (() => {
-  const UPDATE_VERSION = '3.3.0';
+  const UPDATE_VERSION = '3.3.1';
   const RAPID_TARGET_MS = 10 * 60 * 1000;
   const RAPID_MEMORY_MS = 60 * 1000;
   const WEAK_BOSS_PASSES = 2;
@@ -23,10 +23,31 @@
   const RAPID_INTRO_MS = 120;
   const PAIR_DEFAULT_ROUNDS = 20;
   const PAIR_TIME_LIMIT = 7;
-  const PAIR_PROTOCOL = 4;
+  const PAIR_PROTOCOL = 5;
   const PAIR_ID_PREFIX = 'wf3-';
   const PAIR_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
   const PEERJS_ASSET = 'peerjs.min.js';
+  // STUN only. PeerJS 1.5.5 still lists its own free TURN relays
+  // (eu-0 / us-0.turn.peerjs.com) by default, but PeerJS discontinued them and
+  // the names no longer resolve, so they are left out. When the devices cannot
+  // reach each other directly (school Wi-Fi, mobile data), the battle switches
+  // to the relay below instead. A TURN server of your own can be added here,
+  // e.g. { urls: 'turns:turn.example.com:443?transport=tcp',
+  //        username: '...', credential: '...' }.
+  const PAIR_ICE_SERVERS = [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+  // A healthy direct WebRTC channel opens in one to three seconds.
+  const PAIR_DIRECT_TIMEOUT_MS = 7_000;
+  const PAIR_RELAY_TAG = 'wf-relay-1';
+  const PAIR_RELAY_JOIN_TIMEOUT_MS = 12_000;
+  const PAIR_RELAY_JOIN_RETRY_MS = 3_000;
+  const PAIR_RELAY_PING_MS = 5_000;
+  const PAIR_RELAY_IDLE_TIMEOUT_MS = 25_000;
+  const PAIR_RELAY_TICK_MS = 1_000;
+  const PAIR_RELAY_OUTBOX_LIMIT = 200;
+  const PAIR_RECONNECT_LIMIT = 8;
 
   const original = {
     startGame,
@@ -104,7 +125,13 @@
     finalizedRound: 0,
     waitTimer: 0,
     closing: false,
-    peerScriptPromise: null
+    peerScriptPromise: null,
+    relay: null,
+    transport: '',
+    directTimer: 0,
+    reconnectTimer: 0,
+    reconnectAttempts: 0,
+    signalingOpened: false
   };
 
   MODES.coverage = {
@@ -269,8 +296,9 @@
               <p class="pair-privacy">
                 氏名・学校名・クラス名は送信しません。回答と得点は対戦中だけ
                 参加ブラウザー間で共有され、苦手データは各端末内に保存されます。
-                対戦中は画面を前面に保ってください。学校の通信設定によっては
-                接続できない場合があります。
+                端末どうしが直接つながらない回線では、PeerJSの接続サーバー経由で
+                対戦データを中継します。対戦中は画面を前面に保ってください。
+                学校の通信設定によっては接続できない場合があります。
               </p>
               <div class="modal-actions">
                 <button id="pairStart" class="primary-btn hidden" type="button" disabled>
@@ -437,6 +465,9 @@
       stopMemoryTimer();
       closePairTransport();
     });
+    // iOS Safari often skips beforeunload when a tab is closed. Closing here
+    // lets relay partners hear "bye" at once instead of after the timeout.
+    window.addEventListener('pagehide', () => closePairTransport());
   }
 
   function installOverrides() {
@@ -1695,15 +1726,24 @@
   function createHostPeer(token, attempt) {
     if (token !== pair.connectionToken) return;
     const code = generatePairCode();
-    const peer = new window.Peer(
-      `${PAIR_ID_PREFIX}${code.toLowerCase()}`,
-      { debug: 0 }
-    );
+    const peer = new window.Peer(pairHostPeerId(code), pairPeerOptions());
     pair.peer = peer;
     pair.code = code;
+    pair.relay = new PairRelayHub(peer, link =>
+      handleIncomingPairConnection(link, token)
+    );
+    let announced = false;
 
     peer.on('open', () => {
       if (token !== pair.connectionToken) return;
+      pair.reconnectAttempts = 0;
+      pair.signalingOpened = true;
+      if (announced) {
+        // Back on the signaling server after a network blip.
+        restorePairLobbyStatus();
+        return;
+      }
+      announced = true;
       setText('#pairCode', code);
       document.querySelector('#pairHostCodeArea')?.classList.remove('hidden');
       document.querySelector('#pairDisconnect')?.classList.remove('hidden');
@@ -1715,44 +1755,66 @@
       renderPairRoster();
     });
 
-    peer.on('connection', connection => {
-      const protocol = Number(connection.metadata?.protocol) || 0;
-      if (
-        protocol !== PAIR_PROTOCOL ||
-        pair.active ||
-        pair.connections.size >= pair.maxPlayers - 1
-      ) {
-        connection.on('open', () => {
-          sendPairDirect(connection, {
-            type: 'join-rejected',
-            reason:
-              protocol !== PAIR_PROTOCOL
-                ? 'update-required'
-                : pair.active
-                  ? 'started'
-                  : 'full'
-          });
-          setTimeout(() => connection.close(), 160);
-        });
-        return;
-      }
-      attachPairConnection(connection, 'host');
-    });
+    peer.on('connection', connection =>
+      handleIncomingPairConnection(connection, token)
+    );
 
     peer.on('error', error => {
       if (
         error?.type === 'unavailable-id' &&
+        !announced &&
         attempt < 4 &&
         token === pair.connectionToken
       ) {
+        pair.relay?.dispose();
+        pair.relay = null;
         try {
           peer.destroy();
         } catch {}
         createHostPeer(token, attempt + 1);
         return;
       }
-      handlePairPeerError(error);
+      handlePairPeerError(error, token);
     });
+
+    peer.on('disconnected', () => handlePairSignalingLost(token));
+  }
+
+  // Direct WebRTC connections and relay links arrive here alike.
+  function handleIncomingPairConnection(connection, token) {
+    if (token !== pair.connectionToken || pair.role !== 'host') {
+      try {
+        connection.close();
+      } catch {}
+      return;
+    }
+    const protocol = Number(connection.metadata?.protocol) || 0;
+    // A guest whose direct channel did not open comes back over the relay
+    // from the same peer ID; it may take over its own seat.
+    const returning = Boolean(findPairPlayerIdByPeer(connection.peer));
+    const others = [...pair.connections.values()]
+      .filter(other => other.peer !== connection.peer)
+      .length;
+    if (
+      protocol !== PAIR_PROTOCOL ||
+      pair.active ||
+      (!returning && others >= pair.maxPlayers - 1)
+    ) {
+      connection.on('open', () => {
+        sendPairDirect(connection, {
+          type: 'join-rejected',
+          reason:
+            protocol !== PAIR_PROTOCOL
+              ? 'update-required'
+              : pair.active
+                ? 'started'
+                : 'full'
+        });
+        setTimeout(() => connection.close(), 160);
+      });
+      return;
+    }
+    attachPairConnection(connection, 'host');
   }
 
   async function joinPairHost() {
@@ -1780,25 +1842,25 @@
     try {
       await ensurePeerJs();
       if (token !== pair.connectionToken) return;
-      const peer = new window.Peer(undefined, { debug: 0 });
+      const peer = new window.Peer(undefined, pairPeerOptions());
       pair.peer = peer;
+      pair.relay = new PairRelayHub(peer);
+      let started = false;
       peer.on('open', () => {
         if (token !== pair.connectionToken) return;
-        const connection = peer.connect(
-          `${PAIR_ID_PREFIX}${code.toLowerCase()}`,
-          {
-            label: 'word-frontline-battle-v4',
-            serialization: 'json',
-            reliable: true,
-            metadata: {
-              protocol: PAIR_PROTOCOL,
-              signature: window.WordFrontlinePlus?.datasetSignature?.() || coverageListSignature()
-            }
-          }
-        );
-        attachPairConnection(connection, 'guest');
+        pair.reconnectAttempts = 0;
+        pair.signalingOpened = true;
+        if (started) {
+          // Back on the signaling server after a network blip.
+          restorePairLobbyStatus();
+          return;
+        }
+        started = true;
+        if (pairRelayForced()) startGuestRelay(token, code);
+        else startGuestDirect(token, code);
       });
-      peer.on('error', handlePairPeerError);
+      peer.on('error', error => handlePairPeerError(error, token));
+      peer.on('disconnected', () => handlePairSignalingLost(token));
       document.querySelector('#pairDisconnect')?.classList.remove('hidden');
     } catch (error) {
       setPairStatus(
@@ -1809,16 +1871,109 @@
     }
   }
 
+  // First choice: a direct WebRTC data channel to the host. If it has not
+  // opened after PAIR_DIRECT_TIMEOUT_MS, or ICE fails ("Negotiation of
+  // connection ... failed"), the guest joins over the relay instead.
+  function startGuestDirect(token, code) {
+    const peer = pair.peer;
+    if (!peer || token !== pair.connectionToken) return;
+    let connection = null;
+    try {
+      connection = peer.connect(pairHostPeerId(code), {
+        label: 'word-frontline-battle-v5',
+        serialization: 'json',
+        reliable: true,
+        metadata: pairJoinMetadata()
+      });
+    } catch (error) {
+      console.warn('Direct battle connection could not start', error);
+    }
+    if (!connection) {
+      startGuestRelay(token, code);
+      return;
+    }
+
+    pair.transport = 'direct';
+    let settled = false;
+    const switchToRelay = reason => {
+      if (
+        settled ||
+        pair.closing ||
+        token !== pair.connectionToken ||
+        pair.connection !== connection
+      ) {
+        return;
+      }
+      settled = true;
+      clearTimeout(pair.directTimer);
+      console.info('Direct battle connection unavailable, using relay:', reason);
+      pair.connection = null;
+      try {
+        connection.close();
+      } catch {}
+      startGuestRelay(token, code);
+    };
+
+    connection.on('open', () => {
+      settled = true;
+      clearTimeout(pair.directTimer);
+    });
+    connection.on('error', error => {
+      if (!connection.open) switchToRelay(error?.type || 'error');
+    });
+    clearTimeout(pair.directTimer);
+    pair.directTimer = setTimeout(
+      () => switchToRelay('timeout'),
+      PAIR_DIRECT_TIMEOUT_MS
+    );
+    attachPairConnection(connection, 'guest');
+  }
+
+  function startGuestRelay(token, code) {
+    if (token !== pair.connectionToken || !pair.relay) return;
+    clearTimeout(pair.directTimer);
+    pair.transport = 'relay';
+    setPairStatus(
+      '直接つながらない回線のため、中継モードでホストへ接続しています…',
+      'wait'
+    );
+    const link = pair.relay.connect(pairHostPeerId(code), pairJoinMetadata());
+    link.on('error', () => {
+      if (
+        pair.closing ||
+        token !== pair.connectionToken ||
+        pair.connection !== link
+      ) {
+        return;
+      }
+      pair.connection = null;
+      setPairStatus(
+        'ホストに接続できませんでした。ホストが対戦コードの画面を開いたままか確認して、もう一度「対戦に参加」を押してください。続く場合は、ホストも含めて全員がページを再読み込みしてください。',
+        'error'
+      );
+    });
+    attachPairConnection(link, 'guest');
+  }
+
   function attachPairConnection(connection, side = pair.role) {
     if (side === 'guest') pair.connection = connection;
     let assignedPlayerId = '';
+    // A guest may abandon a direct channel for the relay, and a host replaces
+    // that seat's connection; events of the replaced one are ignored.
+    const isCurrent = () =>
+      side === 'guest'
+        ? pair.connection === connection
+        : Boolean(assignedPlayerId) &&
+          pair.connections.get(assignedPlayerId) === connection;
 
     connection.on('open', () => {
+      if (side === 'guest' && pair.connection !== connection) return;
       pair.ready = true;
       document.querySelector('#pairDisconnect')?.classList.remove('hidden');
 
       if (side === 'host') {
-        assignedPlayerId = nextPairPlayerId();
+        assignedPlayerId =
+          findPairPlayerIdByPeer(connection.peer) || nextPairPlayerId();
         if (!assignedPlayerId) {
           sendPairDirect(connection, {
             type: 'join-rejected',
@@ -1828,8 +1983,17 @@
           return;
         }
         const seat = Number(assignedPlayerId.slice(1));
+        const replaced = pair.connections.get(assignedPlayerId);
         pair.connections.set(assignedPlayerId, connection);
-        const player = createPairPlayer(assignedPlayerId, seat, true);
+        if (replaced && replaced !== connection) {
+          try {
+            replaced.close();
+          } catch {}
+        }
+        const player =
+          pair.players.get(assignedPlayerId) ||
+          createPairPlayer(assignedPlayerId, seat, true);
+        player.connected = true;
         player.signature = String(connection.metadata?.signature || '');
         pair.players.set(assignedPlayerId, player);
         sendPairDirect(connection, {
@@ -1840,13 +2004,7 @@
           players: serializePairPlayers()
         });
         sendPairRoster();
-        const connected = connectedPairPlayers().length;
-        setPairStatus(
-          connected === pair.maxPlayers
-            ? `${pair.maxPlayers}人そろいました。問題数を確認して対戦を開始してください。`
-            : `参加 ${connected} / ${pair.maxPlayers}。あと${pair.maxPlayers - connected}人を待っています。`,
-          connected === pair.maxPlayers ? 'ok' : 'wait'
-        );
+        showHostLobbyStatus();
       } else {
         sendPairDirect(connection, {
           type: 'hello',
@@ -1855,13 +2013,16 @@
           wordCount: getEnglishGroups().size
         });
         setPairStatus(
-          'ホストと接続しました。参加枠を確認しています…',
+          connection.isRelay
+            ? 'ホストと接続しました（中継モード）。参加枠を確認しています…'
+            : 'ホストと接続しました。参加枠を確認しています…',
           'wait'
         );
       }
     });
 
     connection.on('data', data => {
+      if (!isCurrent()) return;
       handlePairMessage(
         data,
         side === 'host' ? assignedPlayerId : 'p1',
@@ -1870,17 +2031,52 @@
     });
 
     connection.on('close', () => {
+      if (!isCurrent()) return;
       handlePairConnectionClosed(
         side === 'host' ? assignedPlayerId : 'p1'
       );
     });
 
     connection.on('error', error => {
-      setPairStatus(
-        `対戦通信でエラーが発生しました。${error?.message || ''}`,
-        'error'
-      );
+      // Before the channel opens, a failure is routine on school networks:
+      // the guest moves to the relay and the host keeps waiting, so nothing
+      // is shown. After it opened, PeerJS follows with 'close', which shows
+      // the disconnect in Japanese.
+      if (isCurrent()) {
+        console.warn('Online battle connection error', error?.type || '', error);
+      }
     });
+  }
+
+  function showHostLobbyStatus() {
+    const connected = connectedPairPlayers().length;
+    setPairStatus(
+      connected === pair.maxPlayers
+        ? `${pair.maxPlayers}人そろいました。問題数を確認して対戦を開始してください。`
+        : `参加 ${connected} / ${pair.maxPlayers}。あと${pair.maxPlayers - connected}人を待っています。`,
+      connected === pair.maxPlayers ? 'ok' : 'wait'
+    );
+  }
+
+  function restorePairLobbyStatus() {
+    if (pair.active || pair.finished) return;
+    if (pair.role === 'host') {
+      if (pair.code) showHostLobbyStatus();
+      return;
+    }
+    if (pair.role !== 'guest') return;
+    if (pair.selfPlayerId && pair.connection?.open) {
+      showGuestJoinedStatus();
+    } else if (pair.connection) {
+      setPairStatus(`${pair.code} のホストへ接続しています…`, 'wait');
+    }
+  }
+
+  function showGuestJoinedStatus() {
+    setPairStatus(
+      `参加しました（${pair.selfPlayerId.toUpperCase()}${pair.connection?.isRelay ? '・中継モード' : ''}）。ホストの開始を待っています。`,
+      'ok'
+    );
   }
 
   function handlePairMessage(message, sourcePlayerId = '', connection = null) {
@@ -1945,10 +2141,7 @@
       pair.ready = true;
       renderPairRoster();
       updatePairLobbyState();
-      setPairStatus(
-        `参加しました（${pair.selfPlayerId.toUpperCase()}）。ホストの開始を待っています。`,
-        'ok'
-      );
+      showGuestJoinedStatus();
       return;
     }
 
@@ -2514,16 +2707,105 @@
     document.querySelector('#pauseSettings')?.classList.remove('hidden');
   }
 
-  function handlePairPeerError(error) {
+  function handlePairPeerError(error, token = pair.connectionToken) {
+    if (token !== pair.connectionToken) return;
     const type = error?.type || '';
+
+    if (type === 'peer-unavailable') {
+      // The server could not deliver to that peer for a few seconds.
+      const missing = extractPairPeerId(error?.message);
+      // Relay frames to a device that is briefly offline: the heartbeat
+      // decides whether the link is really gone.
+      if (pair.relay?.hasRemote(missing)) return;
+      // Guest, direct attempt: the code names no open room.
+      if (
+        pair.role === 'guest' &&
+        pair.transport === 'direct' &&
+        pair.connection &&
+        !pair.connection.open &&
+        (!missing || missing === pairHostPeerId(pair.code))
+      ) {
+        clearTimeout(pair.directTimer);
+        const connection = pair.connection;
+        pair.connection = null;
+        try {
+          connection.close();
+        } catch {}
+        setPairStatus(
+          'その対戦コードのホストが見つかりません。コードを確認してください。',
+          'error'
+        );
+      }
+      // Host: a guest that left before its connection finished.
+      return;
+    }
+
+    if (
+      pair.signalingOpened &&
+      ['network', 'socket-error', 'socket-closed', 'server-error', 'disconnected']
+        .includes(type)
+    ) {
+      // 'disconnected' follows and reconnects (handlePairSignalingLost).
+      if (!pair.active && !pair.finished) {
+        setPairStatus('通信サーバーへ再接続しています…', 'wait');
+      }
+      console.warn('Pair signaling interrupted', type, error);
+      return;
+    }
+
+    if (type === 'webrtc') {
+      // One RTCPeerConnection failed; a guest moves to the relay by itself.
+      console.warn('Pair WebRTC error', error);
+      return;
+    }
+
     const message =
-      type === 'peer-unavailable'
-        ? 'その対戦コードのホストが見つかりません。コードを確認してください。'
-        : type === 'browser-incompatible'
-          ? 'このブラウザーはオンライン対戦に対応していません。Chrome・Edge・Safariの最新版を使ってください。'
-          : 'オンライン接続に失敗しました。学校の通信設定を確認するか、通常モードを利用してください。';
+      type === 'browser-incompatible'
+        ? 'このブラウザーはオンライン対戦に対応していません。Chrome・Edge・Safariの最新版を使ってください。'
+        : 'オンライン接続に失敗しました。学校の通信設定を確認するか、通常モードを利用してください。';
     setPairStatus(message, 'error');
     console.warn('Pair peer error', type, error);
+  }
+
+  // PeerJS does not reconnect to the signaling server by itself. The relay
+  // depends on that connection, and new guests need it to find the host.
+  function handlePairSignalingLost(token) {
+    const peer = pair.peer;
+    if (
+      pair.closing ||
+      token !== pair.connectionToken ||
+      !peer ||
+      peer.destroyed
+    ) {
+      return;
+    }
+    clearTimeout(pair.reconnectTimer);
+    pair.reconnectAttempts++;
+    if (pair.reconnectAttempts > PAIR_RECONNECT_LIMIT) {
+      if (!pair.active && !pair.finished) {
+        setPairStatus(
+          '通信サーバーに再接続できませんでした。インターネット接続を確認して、もう一度コードを作るか参加してください。',
+          'error'
+        );
+      }
+      return;
+    }
+    const delay = Math.min(8_000, 500 * 2 ** Math.min(4, pair.reconnectAttempts - 1));
+    pair.reconnectTimer = setTimeout(() => {
+      if (
+        token !== pair.connectionToken ||
+        pair.peer !== peer ||
+        peer.destroyed ||
+        !peer.disconnected
+      ) {
+        return;
+      }
+      try {
+        peer.reconnect();
+      } catch (error) {
+        console.warn('Pair signaling reconnect failed', error);
+      }
+    }, delay);
   }
 
   function leavePair(showStatus) {
@@ -2550,6 +2832,8 @@
 
   function closePairTransport() {
     pair.closing = true;
+    clearTimeout(pair.directTimer);
+    clearTimeout(pair.reconnectTimer);
     for (const connection of pair.connections.values()) {
       try {
         connection.close();
@@ -2557,9 +2841,15 @@
     }
     pair.connections.clear();
     try { pair.connection?.close(); } catch {}
+    // After the links above said goodbye over the relay.
+    try { pair.relay?.dispose(); } catch {}
     try { pair.peer?.destroy(); } catch {}
     pair.connection = null;
+    pair.relay = null;
     pair.peer = null;
+    pair.transport = '';
+    pair.reconnectAttempts = 0;
+    pair.signalingOpened = false;
     pair.closing = false;
   }
 
@@ -2649,6 +2939,321 @@
     });
 
     return pair.peerScriptPromise;
+  }
+
+  function pairPeerOptions() {
+    return {
+      debug: 0,
+      config: {
+        iceServers: PAIR_ICE_SERVERS.map(server => ({ ...server }))
+      }
+    };
+  }
+
+  function pairHostPeerId(code) {
+    return `${PAIR_ID_PREFIX}${String(code || '').toLowerCase()}`;
+  }
+
+  function pairJoinMetadata() {
+    return {
+      protocol: PAIR_PROTOCOL,
+      signature: window.WordFrontlinePlus?.datasetSignature?.() || coverageListSignature()
+    };
+  }
+
+  // ?pairRelay=1 skips the direct attempt (for checking the relay).
+  function pairRelayForced() {
+    try {
+      return new URLSearchParams(location.search).get('pairRelay') === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function findPairPlayerIdByPeer(peerId) {
+    if (!peerId) return '';
+    for (const [playerId, connection] of pair.connections) {
+      if (connection.peer === peerId) return playerId;
+    }
+    return '';
+  }
+
+  // PeerJS reports undeliverable messages as "Could not connect to peer <id>".
+  function extractPairPeerId(message) {
+    return String(message || '').match(/peer\s+(\S+)\s*$/i)?.[1] || '';
+  }
+
+  function createPairRelayId() {
+    const bytes = new Uint8Array(9);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map(value => value.toString(16).padStart(2, '0')).join('');
+  }
+
+  /*
+   * Relay fallback for networks where WebRTC finds no route.
+   *
+   * PeerJS's free TURN relays are gone, so on school Wi-Fi with client
+   * isolation or on mobile data the data channel never opens ("Negotiation of
+   * connection to ... failed"). The lobby itself still works there, because
+   * every device keeps a WebSocket to the PeerJS signaling server. The relay
+   * sends the battle's small JSON messages over that WebSocket as CANDIDATE
+   * messages addressed to the other peer: the server forwards them and stamps
+   * the sender's ID, and PeerJS ignores them because they carry no
+   * connectionId. A PairRelayLink offers the parts of a PeerJS DataConnection
+   * that this file uses (peer, metadata, open, send, close, and the events
+   * open / data / close / error), so the battle code does not care which one
+   * it has.
+   */
+  class PairRelayLink {
+    constructor(hub, { rid, remote, metadata = {}, initiator = false }) {
+      this.hub = hub;
+      this.rid = rid;
+      this.peer = remote;
+      this.metadata = metadata;
+      this.initiator = initiator;
+      this.isRelay = true;
+      this.open = false;
+      this.closed = false;
+      this.createdAt = Date.now();
+      this.lastHeard = this.createdAt;
+      this.lastSent = 0;
+      this.lastJoinAt = 0;
+      this.sentSeq = 0;
+      this.heardSeq = 0;
+      this.listeners = new Map();
+    }
+
+    on(event, listener) {
+      if (!this.listeners.has(event)) this.listeners.set(event, []);
+      this.listeners.get(event).push(listener);
+      return this;
+    }
+
+    emit(event, value) {
+      for (const listener of [...(this.listeners.get(event) || [])]) {
+        try {
+          listener(value);
+        } catch (error) {
+          console.warn('Relay listener failed', error);
+        }
+      }
+    }
+
+    send(data) {
+      if (!this.open) throw new Error('Relay link is not open');
+      this.frame('data', { d: data });
+    }
+
+    close() {
+      if (this.closed) return;
+      this.frame('bye');
+      this.finish('closed');
+    }
+
+    frame(kind, extra = {}) {
+      this.lastSent = Date.now();
+      return this.hub.sendFrame(this.peer, {
+        wf: PAIR_RELAY_TAG,
+        rid: this.rid,
+        k: kind,
+        s: ++this.sentSeq,
+        ...extra
+      });
+    }
+
+    sendJoin() {
+      this.lastJoinAt = Date.now();
+      this.frame('join', { meta: this.metadata });
+    }
+
+    // Host side, once the battle code has attached its listeners.
+    accept() {
+      if (this.closed) return;
+      this.frame('accept');
+      if (!this.open) {
+        this.open = true;
+        this.emit('open');
+      }
+    }
+
+    receive(frame) {
+      // Frames from one sender arrive in order through the server; a lower
+      // number is a repeat.
+      const seq = Number(frame.s) || 0;
+      if (seq <= this.heardSeq) return;
+      this.heardSeq = seq;
+      this.lastHeard = Date.now();
+      if (this.closed) return;
+
+      if (frame.k === 'join') {
+        // The guest did not hear the accept yet; say it again.
+        if (!this.initiator && this.open) this.frame('accept');
+        return;
+      }
+      if (frame.k === 'bye') {
+        this.finish('remote-closed');
+        return;
+      }
+      if (
+        this.initiator &&
+        !this.open &&
+        (frame.k === 'accept' || frame.k === 'data')
+      ) {
+        this.open = true;
+        this.emit('open');
+      }
+      if (frame.k === 'data' && this.open) this.emit('data', frame.d);
+    }
+
+    tick(now) {
+      if (this.closed) return;
+      if (!this.open) {
+        if (!this.initiator) return;
+        if (now - this.createdAt > PAIR_RELAY_JOIN_TIMEOUT_MS) {
+          this.finish('join-timeout');
+        } else if (now - this.lastJoinAt >= PAIR_RELAY_JOIN_RETRY_MS) {
+          this.sendJoin();
+        }
+        return;
+      }
+      if (now - this.lastHeard > PAIR_RELAY_IDLE_TIMEOUT_MS) {
+        this.finish('timeout');
+      } else if (now - this.lastSent >= PAIR_RELAY_PING_MS) {
+        this.frame('ping');
+      }
+    }
+
+    // Like PeerJS: 'close' for a link that was open, otherwise 'error'.
+    finish(reason) {
+      if (this.closed) return;
+      this.closed = true;
+      const wasOpen = this.open;
+      this.open = false;
+      this.hub.forget(this);
+      if (wasOpen) this.emit('close');
+      else this.emit('error', { type: `relay-${reason}`, message: reason });
+    }
+  }
+
+  class PairRelayHub {
+    constructor(peer, onIncoming = null) {
+      this.peer = peer;
+      this.onIncoming = onIncoming;
+      this.links = new Map();
+      this.outbox = [];
+      this.disposed = false;
+      this.lastTick = Date.now();
+      this.handleServerMessage = message => this.receive(message);
+      this.handlePeerOpen = () => this.flush();
+      peer.socket?.on('message', this.handleServerMessage);
+      peer.on('open', this.handlePeerOpen);
+      this.timer = setInterval(() => this.tick(), PAIR_RELAY_TICK_MS);
+    }
+
+    connect(remote, metadata) {
+      const link = new PairRelayLink(this, {
+        rid: createPairRelayId(),
+        remote,
+        metadata,
+        initiator: true
+      });
+      this.links.set(link.rid, link);
+      link.sendJoin();
+      return link;
+    }
+
+    hasRemote(remote) {
+      if (!remote) return false;
+      for (const link of this.links.values()) {
+        if (link.peer === remote) return true;
+      }
+      return false;
+    }
+
+    receive(message) {
+      const frame = message?.payload;
+      if (this.disposed || !frame || frame.wf !== PAIR_RELAY_TAG) return;
+      const remote = String(message.src || '');
+      const rid = String(frame.rid || '');
+      if (!remote || !/^[0-9a-f]{8,32}$/.test(rid)) return;
+
+      const link = this.links.get(rid);
+      if (link) {
+        if (link.peer === remote) link.receive(frame);
+        return;
+      }
+      if (frame.k !== 'join' || !this.onIncoming) return;
+      const incoming = new PairRelayLink(this, {
+        rid,
+        remote,
+        metadata: {
+          protocol: Number(frame.meta?.protocol) || 0,
+          signature: String(frame.meta?.signature || '').slice(0, 200)
+        }
+      });
+      incoming.heardSeq = Number(frame.s) || 0;
+      this.links.set(rid, incoming);
+      this.onIncoming(incoming);
+      incoming.accept();
+    }
+
+    sendFrame(remote, frame) {
+      if (this.disposed || !remote) return false;
+      const message = { type: 'CANDIDATE', dst: remote, payload: frame };
+      // While the signaling WebSocket reconnects PeerJS drops what is sent,
+      // so keep it until the peer is open again.
+      if (!this.peer.open || this.peer.disconnected) {
+        this.outbox.push(message);
+        if (this.outbox.length > PAIR_RELAY_OUTBOX_LIMIT) this.outbox.shift();
+        return true;
+      }
+      try {
+        this.peer.socket.send(message);
+        return true;
+      } catch (error) {
+        console.warn('Relay send failed', error);
+        return false;
+      }
+    }
+
+    flush() {
+      if (this.disposed || !this.peer.open) return;
+      for (const message of this.outbox.splice(0)) {
+        try {
+          this.peer.socket.send(message);
+        } catch (error) {
+          console.warn('Relay send failed', error);
+        }
+      }
+    }
+
+    tick() {
+      const now = Date.now();
+      // Timers stop while iOS keeps the page in the background. Do not count
+      // that pause as silence from the other device.
+      if (now - this.lastTick > PAIR_RELAY_TICK_MS * 4) {
+        for (const link of this.links.values()) {
+          link.lastHeard = now;
+          if (!link.open) link.createdAt = now;
+        }
+      }
+      this.lastTick = now;
+      for (const link of [...this.links.values()]) link.tick(now);
+    }
+
+    forget(link) {
+      if (this.links.get(link.rid) === link) this.links.delete(link.rid);
+    }
+
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      clearInterval(this.timer);
+      this.peer.socket?.off?.('message', this.handleServerMessage);
+      this.peer.off?.('open', this.handlePeerOpen);
+      this.links.clear();
+      this.outbox.length = 0;
+    }
   }
 
   function generatePairCode() {
@@ -2821,6 +3426,69 @@
       () =>
         typeof original.startStage === 'function' &&
         typeof original.resolveCorrectAnswer === 'function'
+    );
+    test(
+      '停止したPeerJSのTURN中継をICE設定に含めない',
+      () =>
+        pairPeerOptions().config.iceServers.length > 0 &&
+        pairPeerOptions().config.iceServers.every(server =>
+          [].concat(server.urls).every(url => !/turn\.peerjs\.com/.test(url))
+        )
+    );
+    test(
+      '中継リンクは受け入れ後に順番どおり届け、重複を捨てる',
+      () => {
+        const sent = [];
+        const hub = {
+          sendFrame: (remote, frame) => sent.push({ remote, frame }),
+          forget: () => {}
+        };
+        const guest = new PairRelayLink(hub, {
+          rid: 'a1b2c3d4e5f6',
+          remote: 'wf3-abc234',
+          metadata: { protocol: PAIR_PROTOCOL },
+          initiator: true
+        });
+        const events = [];
+        guest.on('open', () => events.push('open'));
+        guest.on('data', data => events.push(data.n));
+        guest.sendJoin();
+        guest.receive({ k: 'data', s: 2, d: { n: 1 } });
+        guest.receive({ k: 'data', s: 2, d: { n: 1 } });
+        guest.receive({ k: 'data', s: 3, d: { n: 2 } });
+        guest.send({ n: 3 });
+        return (
+          sent[0].frame.k === 'join' &&
+          sent[0].remote === 'wf3-abc234' &&
+          sent[1].frame.k === 'data' &&
+          sent[1].frame.s > sent[0].frame.s &&
+          events.join(',') === 'open,1,2'
+        );
+      }
+    );
+    test(
+      '中継リンクは無応答が続くと切断として閉じる',
+      () => {
+        const hub = { sendFrame: () => true, forget: () => {} };
+        const link = new PairRelayLink(hub, {
+          rid: 'f6e5d4c3b2a1',
+          remote: 'peer-x'
+        });
+        let closed = false;
+        link.on('close', () => { closed = true; });
+        link.accept();
+        link.tick(link.lastHeard + PAIR_RELAY_IDLE_TIMEOUT_MS - 1);
+        const stillOpen = link.open;
+        link.tick(link.lastHeard + PAIR_RELAY_IDLE_TIMEOUT_MS + 1);
+        return stillOpen && closed && !link.open;
+      }
+    );
+    test(
+      '届かなかった相手のIDをPeerJSのエラー文から取り出す',
+      () =>
+        extractPairPeerId('Could not connect to peer wf3-abc234') ===
+          'wf3-abc234' &&
+        extractPairPeerId('Lost connection to server.') === ''
     );
 
     const passed = tests.filter(result => result.ok).length;
