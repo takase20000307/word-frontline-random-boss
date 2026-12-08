@@ -149,6 +149,7 @@
 - `listening-data.js`: オリジナル・リスニング問題
 - `teacher-guide.html`: 授業用ガイド
 - `peerjs.min.js` / `peerjs-LICENSE.txt`: 無料のWebRTC対戦用ライブラリとライセンス
+- `word-frontline-pair-link.js`: 対戦の通信（直接接続と、つながらないときのサーバー中継）。リポジトリ直下の同名ファイルと同じ内容に保ちます
 - `.nojekyll`: GitHub Pagesの配信設定
 
 ## ブラウザだけで修正する
@@ -171,4 +172,4 @@
 
 ## 費用と通信
 
-GitHub Pages、Web Speech API、端末内保存を使うため、Firebaseや有料サーバーは不要です。通常学習とリスニングはオフラインでも動きます。オンライン対戦だけはPeerJS/WebRTCの通信を使います。
+GitHub Pages、Web Speech API、端末内保存を使うため、Firebaseや有料サーバーは不要です。通常学習とリスニングはオフラインでも動きます。オンライン対戦だけはPeerJS/WebRTCの通信を使います。端末どうしを直接つなげない回線（スマホのモバイル回線どうしなど）では、約4秒で自動的にPeerJSサーバー（`0.peerjs.com`）経由の中継に切り替えます（v3.3.1）。中継では問題・回答番号・得点だけをHTTPSで送り、氏名などは含みません。

@@ -9,13 +9,16 @@
  *   - a roughly 10-minute whole-range pass followed by one minute of
  *     memorization and two weakness-boss review passes;
  *   - uninterrupted weak-word learning based on accumulated local statistics;
- *   - two-, three-, or four-player code battles over encrypted WebRTC data channels.
+ *   - two-, three-, or four-player code battles. Each player first tries an
+ *     encrypted WebRTC data channel; when the network cannot open one (common
+ *     on mobile data and school Wi-Fi), battle messages go through the PeerJS
+ *     server instead (word-frontline-pair-link.js).
  */
 
 'use strict';
 
 (() => {
-  const UPDATE_VERSION = '3.3.0';
+  const UPDATE_VERSION = '3.3.1';
   const RAPID_TARGET_MS = 10 * 60 * 1000;
   const RAPID_MEMORY_MS = 60 * 1000;
   const WEAK_BOSS_PASSES = 2;
@@ -27,6 +30,7 @@
   const PAIR_ID_PREFIX = 'wf3-';
   const PAIR_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
   const PEERJS_ASSET = 'peerjs.min.js';
+  const PAIR_LINK_ASSET = 'word-frontline-pair-link.js?v=1.0.0';
 
   const original = {
     startGame,
@@ -84,6 +88,7 @@
     role: '',
     code: '',
     peer: null,
+    hub: null,
     connection: null,
     connections: new Map(),
     connectionToken: 0,
@@ -104,7 +109,8 @@
     finalizedRound: 0,
     waitTimer: 0,
     closing: false,
-    peerScriptPromise: null
+    peerScriptPromise: null,
+    linkScriptPromise: null
   };
 
   MODES.coverage = {
@@ -435,6 +441,10 @@
 
     window.addEventListener('beforeunload', () => {
       stopMemoryTimer();
+      closePairTransport();
+    });
+    // iPhone and iPad Safari often skip beforeunload; pagehide still fires.
+    window.addEventListener('pagehide', () => {
       closePairTransport();
     });
   }
@@ -1680,7 +1690,7 @@
     setPairStatus('オンライン接続機能を準備しています…', 'wait');
 
     try {
-      await ensurePeerJs();
+      await ensurePairNetworking();
       if (token !== pair.connectionToken) return;
       createHostPeer(token, 0);
     } catch (error) {
@@ -1697,12 +1707,18 @@
     const code = generatePairCode();
     const peer = new window.Peer(
       `${PAIR_ID_PREFIX}${code.toLowerCase()}`,
-      { debug: 0 }
+      pairPeerOptions()
     );
+    // The hub accepts players over a direct channel or the server relay.
+    const hub = window.WordFrontlinePairLink.createHub(peer, { accept: true });
+    let opened = false;
     pair.peer = peer;
+    pair.hub = hub;
     pair.code = code;
 
-    peer.on('open', () => {
+    // once: PeerJS fires "open" again after reconnecting to its server.
+    peer.once('open', () => {
+      opened = true;
       if (token !== pair.connectionToken) return;
       setText('#pairCode', code);
       document.querySelector('#pairHostCodeArea')?.classList.remove('hidden');
@@ -1715,7 +1731,7 @@
       renderPairRoster();
     });
 
-    peer.on('connection', connection => {
+    hub.on('connection', connection => {
       const protocol = Number(connection.metadata?.protocol) || 0;
       if (
         protocol !== PAIR_PROTOCOL ||
@@ -1739,15 +1755,16 @@
       attachPairConnection(connection, 'host');
     });
 
-    peer.on('error', error => {
+    hub.on('error', error => {
+      if (pair.hub !== hub) return;
       if (
         error?.type === 'unavailable-id' &&
+        !opened &&
         attempt < 4 &&
         token === pair.connectionToken
       ) {
-        try {
-          peer.destroy();
-        } catch {}
+        try { hub.close(); } catch {}
+        try { peer.destroy(); } catch {}
         createHostPeer(token, attempt + 1);
         return;
       }
@@ -1778,13 +1795,16 @@
     setPairStatus(`${code} のホストへ接続しています…`, 'wait');
 
     try {
-      await ensurePeerJs();
+      await ensurePairNetworking();
       if (token !== pair.connectionToken) return;
-      const peer = new window.Peer(undefined, { debug: 0 });
+      const peer = new window.Peer(undefined, pairPeerOptions());
+      const hub = window.WordFrontlinePairLink.createHub(peer, { accept: false });
       pair.peer = peer;
-      peer.on('open', () => {
+      pair.hub = hub;
+      // once: PeerJS fires "open" again after reconnecting to its server.
+      peer.once('open', () => {
         if (token !== pair.connectionToken) return;
-        const connection = peer.connect(
+        const connection = hub.connect(
           `${PAIR_ID_PREFIX}${code.toLowerCase()}`,
           {
             label: 'word-frontline-battle-v4',
@@ -1798,7 +1818,9 @@
         );
         attachPairConnection(connection, 'guest');
       });
-      peer.on('error', handlePairPeerError);
+      hub.on('error', error => {
+        if (pair.hub === hub) handlePairPeerError(error);
+      });
       document.querySelector('#pairDisconnect')?.classList.remove('hidden');
     } catch (error) {
       setPairStatus(
@@ -1818,11 +1840,11 @@
       document.querySelector('#pairDisconnect')?.classList.remove('hidden');
 
       if (side === 'host') {
-        assignedPlayerId = nextPairPlayerId();
+        assignedPlayerId = pair.active ? '' : nextPairPlayerId();
         if (!assignedPlayerId) {
           sendPairDirect(connection, {
             type: 'join-rejected',
-            reason: 'full'
+            reason: pair.active ? 'started' : 'full'
           });
           setTimeout(() => connection.close(), 160);
           return;
@@ -1861,6 +1883,15 @@
       }
     });
 
+    // Only joining players switch paths; the host follows their choice.
+    connection.on('transport', mode => {
+      if (side !== 'guest' || mode !== 'relay' || pair.connection !== connection) return;
+      setPairStatus(
+        '直接つながらないため、サーバー経由の中継に切り替えて接続しています…',
+        'wait'
+      );
+    });
+
     connection.on('data', data => {
       handlePairMessage(
         data,
@@ -1876,11 +1907,21 @@
     });
 
     connection.on('error', error => {
-      setPairStatus(
-        `対戦通信でエラーが発生しました。${error?.message || ''}`,
-        'error'
-      );
+      console.warn('Online battle link error', error?.type || '', error);
+      if (side !== 'guest' || pair.connection !== connection) return;
+      setPairStatus(describePairLinkError(error), 'error');
     });
+  }
+
+  function describePairLinkError(error) {
+    const type = error?.type || '';
+    if (type === 'closed-by-host') {
+      return 'ホストが接続を受け付けませんでした。コードを確認して、もう一度参加してください。';
+    }
+    if (type === 'relay-timeout') {
+      return 'ホストから応答がありませんでした。ホストと参加者の全員がページを再読み込みし、ホストが対戦コードを作り直してから、もう一度参加してください。';
+    }
+    return 'ホストとの接続に失敗しました。もう一度「対戦に参加」を押してください。';
   }
 
   function handlePairMessage(message, sourcePlayerId = '', connection = null) {
@@ -1945,8 +1986,9 @@
       pair.ready = true;
       renderPairRoster();
       updatePairLobbyState();
+      const relayed = pair.connection?.transport === 'relay';
       setPairStatus(
-        `参加しました（${pair.selfPlayerId.toUpperCase()}）。ホストの開始を待っています。`,
+        `参加しました（${pair.selfPlayerId.toUpperCase()}${relayed ? '・サーバー中継' : ''}）。ホストの開始を待っています。`,
         'ok'
       );
       return;
@@ -2521,7 +2563,9 @@
         ? 'その対戦コードのホストが見つかりません。コードを確認してください。'
         : type === 'browser-incompatible'
           ? 'このブラウザーはオンライン対戦に対応していません。Chrome・Edge・Safariの最新版を使ってください。'
-          : 'オンライン接続に失敗しました。学校の通信設定を確認するか、通常モードを利用してください。';
+          : ['network', 'server-error', 'socket-error', 'socket-closed'].includes(type)
+            ? 'オンライン対戦のサーバーと通信できませんでした。インターネット接続や学校のWebフィルタを確認して、もう一度試してください。'
+            : 'オンライン接続に失敗しました。学校の通信設定を確認するか、通常モードを利用してください。';
     setPairStatus(message, 'error');
     console.warn('Pair peer error', type, error);
   }
@@ -2557,8 +2601,11 @@
     }
     pair.connections.clear();
     try { pair.connection?.close(); } catch {}
+    // Closing the hub tells relay partners "bye" before the server socket goes.
+    try { pair.hub?.close(); } catch {}
     try { pair.peer?.destroy(); } catch {}
     pair.connection = null;
+    pair.hub = null;
     pair.peer = null;
     pair.closing = false;
   }
@@ -2615,40 +2662,59 @@
     setText('#pairRoundHud', `ROUND ${pair.round} / ${pair.rounds}`);
   }
 
-  function ensurePeerJs() {
-    if (window.Peer) return Promise.resolve(window.Peer);
-    if (pair.peerScriptPromise) return pair.peerScriptPromise;
+  // PeerJS (signalling and WebRTC) and the link that adds the server relay
+  // are loaded only when someone opens an online battle.
+  function ensurePairNetworking() {
+    return Promise.all([
+      loadPairScript('peerScriptPromise', PEERJS_ASSET, 'Peer', 'data-word-frontline-peerjs'),
+      loadPairScript(
+        'linkScriptPromise',
+        PAIR_LINK_ASSET,
+        'WordFrontlinePairLink',
+        'data-word-frontline-pair-link'
+      )
+    ]);
+  }
 
-    pair.peerScriptPromise = new Promise((resolve, reject) => {
-      const existing = document.querySelector('script[data-word-frontline-peerjs]');
-      if (existing) {
-        existing.addEventListener('load', () => resolve(window.Peer), {
-          once: true
-        });
-        existing.addEventListener('error', reject, { once: true });
-        return;
-      }
+  function loadPairScript(cacheKey, src, globalName, marker) {
+    if (window[globalName]) return Promise.resolve(window[globalName]);
+    if (pair[cacheKey]) return pair[cacheKey];
 
+    pair[cacheKey] = new Promise((resolve, reject) => {
+      // A tag left by an earlier failed attempt would never fire again.
+      document.querySelector(`script[${marker}]`)?.remove();
       const script = document.createElement('script');
-      script.src = PEERJS_ASSET;
+      script.src = src;
       script.async = true;
-      script.crossOrigin = 'anonymous';
-      script.dataset.wordFrontlinePeerjs = '1';
+      script.setAttribute(marker, '1');
       script.onload = () => {
-        if (window.Peer) resolve(window.Peer);
-        else reject(new Error('PeerJS did not expose Peer'));
+        if (window[globalName]) resolve(window[globalName]);
+        else reject(new Error(`${src} did not define ${globalName}`));
       };
-      script.onerror = () => reject(new Error('PeerJS download failed'));
+      script.onerror = () => reject(new Error(`${src} download failed`));
       document.head.appendChild(script);
       setTimeout(() => {
-        if (!window.Peer) reject(new Error('PeerJS download timed out'));
+        if (!window[globalName]) reject(new Error(`${src} download timed out`));
       }, 10_000);
     }).catch(error => {
-      pair.peerScriptPromise = null;
+      pair[cacheKey] = null;
       throw error;
     });
 
-    return pair.peerScriptPromise;
+    return pair[cacheKey];
+  }
+
+  function pairPeerOptions() {
+    return {
+      debug: 0,
+      config: {
+        iceServers: window.WordFrontlinePairLink.ICE_SERVERS.map(server => ({
+          ...server,
+          urls: Array.isArray(server.urls) ? [...server.urls] : server.urls
+        })),
+        sdpSemantics: 'unified-plan'
+      }
+    };
   }
 
   function generatePairCode() {
